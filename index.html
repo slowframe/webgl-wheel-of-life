@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bhavachakra — spike</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+Tibetan&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #nidana-overlay {
+    position: fixed;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<svg id="nidana-overlay" xmlns="http://www.w3.org/2000/svg"></svg>
+<script>
+// 12 nidanas clockwise from 12:30, first syllable in Tibetan
+const NIDANAS = [
+  'མ',   // 1  ignorance       avidya
+  'འདུ', // 2  formation       samskara
+  'རྣམ', // 3  consciousness   vijnana
+  'མིང', // 4  name-form       namarupa
+  'སྐྱེ', // 5  six senses      sadayatana
+  'རེག', // 6  contact         sparsa
+  'ཚོར', // 7  sensation       vedana
+  'སྲེད', // 8  craving         trsna
+  'ལེན', // 9  grasping        upadana
+  'སྲིད', // 10 becoming        bhava
+  'སྐྱེ', // 11 birth           jati
+  'རྒ',  // 12 aging/death     jaramarana
+];
+
+function buildNidanaOverlay() {
+  const W = window.innerWidth, H = window.innerHeight;
+  const svg = document.getElementById('nidana-overlay');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.innerHTML = '';
+
+  // Match wheel shader geometry exactly
+  const aspect = W / H;
+  // wheel center in pixel space
+  const cx = W / 2;
+  const cy = H * (0.5 - 0.06); // center offset matches shader vec2(0.0, 0.06)
+
+  // R = 0.36 of shorter dimension, in pixels
+  const minDim = Math.min(W, H);
+  const R = 0.36 * minDim;
+  const rimOuter = R + 0.042 * minDim;
+
+  // radial midpoint of nidana band
+  const bandMid = (R + rimOuter) / 2;
+
+  // cell 1 midpoint at 12:30 = -90° + 15° = -75° from positive x-axis
+  // then clockwise every 30°
+  // in SVG/math: angle from positive x, clockwise = increasing angle
+  const startAngleDeg = -75; // 12:30 position
+
+  for (let i = 0; i < 12; i++) {
+    const angleDeg = startAngleDeg + i * 30;
+    const angleRad = angleDeg * Math.PI / 180;
+
+    // position on band midpoint circle
+    const px = cx + bandMid * Math.cos(angleRad);
+    const py = cy + bandMid * Math.sin(angleRad);
+
+    // rotation: character baseline points toward center
+    // at 12:30 (-75°) the character is nearly upright
+    // rotate = angleDeg + 90 so top of char points inward
+    const rotateDeg = angleDeg + 90;
+
+    const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    text.setAttribute('x', px);
+    text.setAttribute('y', py);
+    text.setAttribute('text-anchor', 'middle');
+    text.setAttribute('dominant-baseline', 'middle');
+    text.setAttribute('transform', `rotate(${rotateDeg}, ${px}, ${py})`);
+    text.setAttribute('font-family', '"Noto Serif Tibetan", serif');
+    text.setAttribute('font-size', Math.round(rimOuter - R) * 0.75);
+    text.setAttribute('fill', '#c8a84b');
+    text.setAttribute('opacity', '0.85');
+    text.textContent = NIDANAS[i];
+    svg.appendChild(text);
+  }
+}
+
+window.addEventListener('resize', buildNidanaOverlay);
+buildNidanaOverlay();
+</script>
+<script>
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl');
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ── Shaders ──────────────────────────────────────────────────────────────────
+
+const VS = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+// Background: black bottom → deep indigo/blue top
+const FS_BG = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2 uRes;
+
+void main() {
+  vec3 black = vec3(0.0, 0.0, 0.0);
+  vec3 deepBlue = vec3(0.05, 0.09, 0.34);
+  vec3 cyan = vec3(0.005, 0.010, 0.03);
+  vec3 col = mix(black, deepBlue, pow(vUv.y, 0.7));
+  // subtle vignette
+  vec2 centered = vUv - 0.5;
+  float vig = 1.0 - dot(centered, centered) * 1.2;
+  col *= vig;
+
+  // aspect-correct distance from wheel center — matches wheel shader exactly
+  // wheel shader: center = vec2(0.0, 0.06) * aspect, in [-aspect/2..aspect/2] x [-0.5..0.5] space
+  float aspect = uRes.x / uRes.y;
+  vec2 p = (vUv - 0.5) * vec2(aspect, 1.0);
+  vec2 wheelCenter = vec2(0.0, 0.06) * vec2(aspect, 1.0);
+  float d = length(p - wheelCenter);
+
+  // R=0.36 + 0.038 outer rim in aspect-space
+  float R = 0.36;
+  float Rout = R + 0.042;
+  // cyan aurora: starts at outer rim, blooms outward
+  float aurora = smoothstep(Rout - 0.01, Rout + 0.04, d) * smoothstep(Rout + 0.36, Rout + 0.10, d);
+  // dark blue overlay: tight darkening right against the outer rim
+  float blueHalo = smoothstep(Rout + 0.016, Rout, d);
+  // outer darkness
+  float outerDark = smoothstep(Rout + 0.12, Rout + 0.44, d);
+
+  col += cyan * aurora * 0.6;
+  col = mix(col, vec3(0.02, 0.04, 0.18), blueHalo);
+  col *= mix(1.0, 0.15, outerDark);
+
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+// Wheel disc + hell wedge
+// uRes: canvas resolution
+// uTime: elapsed seconds
+const FS_WHEEL = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2 uRes;
+uniform float uTime;
+
+// hash / noise
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i), hash(i + vec2(1,0)), u.x),
+    mix(hash(i + vec2(0,1)), hash(i + vec2(1,1)), u.x),
+    u.y
+  );
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 5; i++) {
+    v += a * noise(p);
+    p *= 2.1;
+    a *= 0.5;
+  }
+  return v;
+}
+
+const float PI = 3.14159265359;
+const float TAU = 6.28318530718;
+
+void main() {
+  vec2 uv = vUv;
+  vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
+
+  // centered coords, aspect corrected
+  vec2 p = (uv - 0.5) * aspect;
+
+  // wheel center slightly above canvas center
+  vec2 center = vec2(0.0, 0.06) * aspect;
+  vec2 d = p - center;
+
+  float dist = length(d);
+  float angle = atan(d.y, d.x); // -PI to PI
+
+  // wheel radius as fraction of shorter dimension
+  float R = 0.36;
+  float inWheel = step(dist, R);
+
+  // ── Wheel disc base ───────────────────────────────────────────────────────
+  // angular drift: rotate noise sample coords slowly around center
+  float driftAngle = angle + uTime * 0.18;
+  vec2 driftCoord = vec2(cos(driftAngle), sin(driftAngle)) * dist * 5.5;
+  float n  = fbm(driftCoord);
+  float n2 = fbm(driftCoord * 1.6 + 7.3);
+  vec3 discBase = mix(
+    vec3(0.05, 0.02, 0.07),
+    vec3(0.16, 0.07, 0.18),
+    n * 0.7
+  );
+  discBase = mix(discBase, vec3(0.08, 0.04, 0.12), n2 * 0.4);
+  // radial fade: brighter at center, darker toward edge
+  float radialFade = 1.0 - smoothstep(0.0, R, dist);
+  discBase *= mix(0.5, 1.1, radialFade);
+
+  // ── Hell wedge ────────────────────────────────────────────────────────────
+  // Centered at bottom: -PI/2, spanning 1/6 of circle = PI/3
+  // Traditional bottom-center = pointing down
+  float hellCenter = -PI * 0.5;
+  float wedgeHalf = PI / 6.0; // 60 deg half-angle = 1/6 of wheel
+
+  // angular distance from hell center
+  float angDiff = angle - hellCenter;
+  // wrap to [-PI, PI]
+  angDiff = mod(angDiff + PI, TAU) - PI;
+  float inHell = step(abs(angDiff), wedgeHalf) * inWheel;
+
+  // normalized position within wedge: t=0 center, t=1 edge; r=0 hub, r=1 rim
+  float wedgeT = abs(angDiff) / wedgeHalf; // angular position 0..1
+  float wedgeR = dist / R;                  // radial position 0..1
+
+  // Hell gradient: deep black-red at hub → intense orange-red mid → bright 
+  // searing yellow-orange at rim
+  vec3 hellHub   = vec3(0.08, 0.0, 0.0);
+  vec3 hellMid   = vec3(0.72, 0.08, 0.0);
+  vec3 hellRim   = vec3(0.98, 0.52, 0.02);
+  vec3 hellHot   = vec3(1.0,  0.88, 0.3);
+
+  vec3 hellCol = hellHub;
+  hellCol = mix(hellCol, hellMid, smoothstep(0.0, 0.35, wedgeR));
+  hellCol = mix(hellCol, hellRim, smoothstep(0.25, 0.72, wedgeR));
+  hellCol = mix(hellCol, hellHot, smoothstep(0.65, 1.0, wedgeR) * (1.0 - wedgeT * 0.5));
+
+  // Directional vein noise: stretched radially to create upward flame streaks
+  // angular compression × radial stretch = elongated vertical tendrils
+  vec2 veinCoord = vec2(angDiff * 18.0, wedgeR * 5.0 - uTime * 0.08);
+  float vn = fbm(veinCoord);
+  // sharpen to near-hard vein edges
+  float veinMask = smoothstep(0.38, 0.56, vn);
+
+  // second layer: finer veins, faster drift
+  vec2 veinCoord2 = vec2(angDiff * 28.0, wedgeR * 7.0 - uTime * 0.10 + 4.7);
+  float vn2 = fbm(veinCoord2);
+  float veinMask2 = smoothstep(0.42, 0.54, vn2);
+
+  // multiply: veins carve dark channels into the base — visible contrast
+  float veinStrength = smoothstep(0.05, 0.6, wedgeR); // no veins near dead hub
+  hellCol *= mix(1.0, mix(0.28, 1.0, veinMask), veinStrength * 0.85);
+  // add bright hot cores along fine veins
+  hellCol += vec3(0.9, 0.6, 0.1) * veinMask2 * veinStrength * 0.5;
+
+  // angular falloff: edges of wedge cooler/darker
+  float edgeFade = smoothstep(1.0, 0.45, wedgeT);
+  hellCol *= mix(0.45, 1.0, edgeFade);
+
+  // strong pulsing ember — clearly visible breathing
+  float pulse = sin(uTime * 1.8) * 0.18 + 0.82;
+  float pulse2 = sin(uTime * 3.1 + 1.2) * 0.09;
+  hellCol *= (pulse + pulse2);
+
+  // ── Hungry Ghosts wedge ───────────────────────────────────────────────────
+  // Bottom-left: centered at -PI*5/6 (150° below left, between hell and left)
+  float ghostCenter = -PI * 5.0 / 6.0;
+  float ghostDiff = angle - ghostCenter;
+  ghostDiff = mod(ghostDiff + PI, TAU) - PI;
+  float inGhost = step(abs(ghostDiff), wedgeHalf) * inWheel;
+
+  float ghostT = abs(ghostDiff) / wedgeHalf;
+  float ghostR = dist / R;
+
+  // Sickly palette: desaturated, lighter, more gray-purple than vivid violet
+  vec3 ghostHub = vec3(0.08, 0.06, 0.12);
+  vec3 ghostMid = vec3(0.32, 0.26, 0.38);
+  vec3 ghostRim = vec3(0.58, 0.52, 0.64);
+  vec3 ghostHot = vec3(0.78, 0.74, 0.82);
+
+  vec3 ghostCol = ghostHub;
+  ghostCol = mix(ghostCol, ghostMid, smoothstep(0.0, 0.35, ghostR));
+  ghostCol = mix(ghostCol, ghostRim, smoothstep(0.25, 0.72, ghostR));
+  ghostCol = mix(ghostCol, ghostHot, smoothstep(0.65, 1.0, ghostR) * (1.0 - ghostT * 0.5));
+
+  // Formless blobs — cartesian to avoid streaks, higher contrast so they read
+  vec2 ghostP = d / R;
+  vec2 blobA = ghostP * 2.2 + uTime * vec2(-0.08, 0.02);
+  vec2 blobB = ghostP * 1.8 + uTime * vec2(-0.07, 0.01) + 3.7;
+  vec2 blobC = ghostP * 2.6 + uTime * vec2(-0.09, 0.02) + 7.1;
+  float fa = fbm(blobA);
+  float fb = fbm(blobB);
+  float fc = fbm(blobC);
+  float fogMask = fa * 0.45 + fb * 0.35 + fc * 0.2;
+
+  // sharpen the mask so blobs have edges, not just gradient wash
+  float fogSharp = smoothstep(0.38, 0.62, fogMask);
+  float fogStrength = smoothstep(0.05, 0.4, ghostR);
+  // both lighten and darken — blobs of slightly different density
+  ghostCol = mix(ghostCol, ghostCol * 0.35, fogSharp * fogStrength * 0.7);
+  ghostCol = mix(ghostCol, ghostCol * 1.5 + vec3(0.08, 0.06, 0.12), (1.0 - fogSharp) * fogStrength * 0.5);
+
+  float ghostEdgeFade = smoothstep(1.0, 0.45, ghostT);
+  ghostCol *= mix(0.45, 1.0, ghostEdgeFade);
+
+  // slow hollow pulse — like breathing with nothing inside
+  float gPulse = sin(uTime * 1.6) * 0.16 + 0.84;
+  ghostCol *= gPulse;
+
+  // ── Animal wedge ──────────────────────────────────────────────────────────
+  // Bottom-right: centered at -PI/6
+  float animalCenter = -PI / 6.0;
+  float animalDiff = angle - animalCenter;
+  animalDiff = mod(animalDiff + PI, TAU) - PI;
+  float inAnimal = step(abs(animalDiff), wedgeHalf) * inWheel;
+
+  float animalT = abs(animalDiff) / wedgeHalf;
+  float animalR = dist / R;
+
+  vec3 animalHub = vec3(0.03, 0.02, 0.01);
+  vec3 animalMid = vec3(0.18, 0.12, 0.03);
+  vec3 animalRim = vec3(0.28, 0.22, 0.05);
+  vec3 animalHot = vec3(0.44, 0.38, 0.08);
+
+  vec3 animalCol = animalHub;
+  animalCol = mix(animalCol, animalMid, smoothstep(0.0, 0.35, animalR));
+  animalCol = mix(animalCol, animalRim, smoothstep(0.25, 0.72, animalR));
+  animalCol = mix(animalCol, animalHot, smoothstep(0.65, 1.0, animalR) * (1.0 - animalT * 0.5));
+
+  // Tight turbulent knots — domain warp with high frequency, writhing motion
+  vec2 animalP = d / R;
+  // drift lower-left to upper-right: positive x and y
+  vec2 animalDrift = animalP + uTime * vec2(-0.008, -0.008);
+  // first warp pass — coarse
+  vec2 warpA = vec2(
+    fbm(animalDrift * 5.0),
+    fbm(animalDrift * 5.0 + 4.2)
+  );
+  // second warp pass — fine, offset direction
+  vec2 warpB = vec2(
+    fbm(animalDrift * 8.0 + warpA * 0.6 + 1.7),
+    fbm(animalDrift * 8.0 + warpA * 0.6 + 8.3)
+  );
+  // sample at double-warped position — tight writhing knots
+  float tangle  = fbm(animalDrift * 6.0 + warpB * 0.5);
+  float tangle2 = fbm(animalDrift * 9.0 + warpB * 0.4 + 3.1);
+
+  // sharpen tangle to create hard-edged dense patches vs gaps
+  float tangleMask = smoothstep(0.35, 0.58, tangle);
+  float tangleStrength = smoothstep(0.05, 0.5, animalR);
+  // deep dark channels — feels dense, suffocating
+  animalCol *= mix(1.0, mix(0.12, 1.05, tangleMask), tangleStrength * 0.92);
+
+  // sickly yellow-green catchlight in the gaps — like light through canopy
+  float catchLight = smoothstep(0.60, 0.76, tangle2) * tangleStrength;
+  animalCol += vec3(0.22, 0.35, 0.02) * catchLight * 0.65;
+  // occasional brown-orange glint — exposed earth, bone
+  float glint = smoothstep(0.68, 0.80, tangle) * tangleStrength * smoothstep(0.3, 0.7, animalR);
+  animalCol += vec3(0.35, 0.18, 0.02) * glint * 0.5;
+
+  float animalEdgeFade = smoothstep(1.0, 0.45, animalT);
+  animalCol *= mix(0.45, 1.0, animalEdgeFade);
+
+  float aPulse  = sin(uTime * 2.1) * 0.14 + 0.86;
+  float aPulse2 = sin(uTime * 3.7 + 0.9) * 0.07;
+  animalCol *= (aPulse + aPulse2);
+
+  // ── Human wedge ───────────────────────────────────────────────────────────
+  // Left: centered at PI*5/6 (150°)
+  float humanCenter = PI * 5.0 / 6.0;
+  float humanDiff = angle - humanCenter;
+  humanDiff = mod(humanDiff + PI, TAU) - PI;
+  float inHuman = step(abs(humanDiff), wedgeHalf) * inWheel;
+
+  float humanT = abs(humanDiff) / wedgeHalf;
+  float humanR = dist / R;
+
+  // Warm earthy palette: deep ochre-black at hub → warm brown-gold mid →
+  // dusty amber at rim
+  vec3 humanHub = vec3(0.06, 0.03, 0.02);
+  vec3 humanMid = vec3(0.38, 0.18, 0.12);
+  vec3 humanRim = vec3(0.62, 0.38, 0.28);
+  vec3 humanHot = vec3(0.80, 0.56, 0.44);
+
+  vec3 humanCol = humanHub;
+  humanCol = mix(humanCol, humanMid, smoothstep(0.0, 0.35, humanR));
+  humanCol = mix(humanCol, humanRim, smoothstep(0.25, 0.72, humanR));
+  humanCol = mix(humanCol, humanHot, smoothstep(0.65, 1.0, humanR) * (1.0 - humanT * 0.5));
+
+  // Voronoi cellular texture — distinct cracked cells, unlike anything else
+  // slow drift upward — striving
+  vec2 humanP = d / R;
+  vec2 cellCoord = humanP * 5.5 + uTime * vec2(0.0, 0.07);
+
+  // voronoi with clean 2D hash
+  vec2 cellI = floor(cellCoord);
+  vec2 cellF = fract(cellCoord);
+  float minD1 = 8.0;
+  float minD2 = 8.0;
+  for (int ky = -1; ky <= 1; ky++) {
+    for (int kx = -1; kx <= 1; kx++) {
+      vec2 nb = vec2(float(kx), float(ky));
+      vec2 hv = vec2(
+        hash(cellI + nb),
+        hash(cellI + nb + vec2(31.41, 27.18))
+      );
+      // animate cell points slowly
+      hv = 0.5 + 0.5 * sin(uTime * 0.12 + 6.28 * hv);
+      float dd = length(nb + hv - cellF);
+      if (dd < minD1) { minD2 = minD1; minD1 = dd; }
+      else if (dd < minD2) { minD2 = dd; }
+    }
+  }
+  float cellEdge = minD2 - minD1;
+  float cellBody = minD1;
+
+  float cellStrength = smoothstep(0.05, 0.5, humanR);
+  humanCol *= mix(1.0, mix(0.15, 1.0, smoothstep(0.0, 0.18, cellEdge)), cellStrength * 0.85);
+  humanCol += vec3(0.35, 0.12, 0.08) * smoothstep(0.25, 0.0, cellBody) * cellStrength * 0.6;
+
+  float humanEdgeFade = smoothstep(1.0, 0.45, humanT);
+  humanCol *= mix(0.45, 1.0, humanEdgeFade);
+
+  float hPulse = sin(uTime * 1.2) * 0.13 + 0.87;
+  humanCol *= hPulse;
+
+  // ── Jealous Gods wedge ────────────────────────────────────────────────────
+  // 2 o'clock: centered at PI/6 (30°)
+  float jgCenter = PI / 6.0;
+  float jgDiff = angle - jgCenter;
+  jgDiff = mod(jgDiff + PI, TAU) - PI;
+  float inJG = step(abs(jgDiff), wedgeHalf) * inWheel;
+
+  float jgT = abs(jgDiff) / wedgeHalf;
+  float jgR = dist / R;
+
+  // Cold electric palette: near-black at hub → steel blue-green mid →
+  // sharp electric cyan-white at rim — envy, conflict, cold intensity
+  vec3 jgHub = vec3(0.01, 0.03, 0.04);
+  vec3 jgMid = vec3(0.04, 0.22, 0.28);
+  vec3 jgRim = vec3(0.10, 0.52, 0.60);
+  vec3 jgHot = vec3(0.40, 0.82, 0.88);
+
+  vec3 jgCol = jgHub;
+  jgCol = mix(jgCol, jgMid, smoothstep(0.0, 0.35, jgR));
+  jgCol = mix(jgCol, jgRim, smoothstep(0.25, 0.72, jgR));
+  jgCol = mix(jgCol, jgHot, smoothstep(0.65, 1.0, jgR) * (1.0 - jgT * 0.5));
+
+  // Interference / ripple texture — concentric rings + angular waves colliding
+  vec2 jgP = d / R;
+  float radialWave  = sin(jgR * 28.0 - uTime * 0.6) * 0.5 + 0.5;
+  float angularWave = sin(jgDiff * 14.0 - uTime * 0.5) * 0.5 + 0.5;
+  // standing interference: multiply two wave families
+  float interference = radialWave * angularWave;
+  // add diagonal wave for complexity
+  float diagWave = sin((jgP.x + jgP.y) * 18.0 - uTime * 0.55) * 0.5 + 0.5;
+  float pattern = interference * 0.6 + diagWave * 0.4;
+
+  float jgStrength = smoothstep(0.05, 0.5, jgR);
+  // bright sharp ridges, dark troughs — like light on disturbed water
+  jgCol *= mix(1.0, mix(0.18, 1.3, pattern), jgStrength * 0.88);
+  // electric cyan flare on wave peaks
+  jgCol += vec3(0.0, 0.30, 0.40) * smoothstep(0.72, 0.95, pattern) * jgStrength * 0.7;
+
+  float jgEdgeFade = smoothstep(1.0, 0.45, jgT);
+  jgCol *= mix(0.45, 1.0, jgEdgeFade);
+
+  // sharp agitated pulse — conflict, never at rest
+  float jgPulse  = sin(uTime * 2.4) * 0.16 + 0.84;
+  float jgPulse2 = sin(uTime * 4.1 + 1.8) * 0.08;
+  jgCol *= (jgPulse + jgPulse2);
+
+  jgCol *= (jgPulse + jgPulse2);
+
+  // ── Gods wedge ────────────────────────────────────────────────────────────
+  // 12 o'clock: centered at PI/2 (90°)
+  float godCenter = PI / 2.0;
+  float godDiff = angle - godCenter;
+  godDiff = mod(godDiff + PI, TAU) - PI;
+  float inGod = step(abs(godDiff), wedgeHalf) * inWheel;
+
+  float godT = abs(godDiff) / wedgeHalf;
+  float godR = dist / R;
+
+  // Transcendent palette: deep violet-black at hub → rich violet mid →
+  // pale luminous white-violet at rim
+  vec3 godHub = vec3(0.02, 0.01, 0.05);
+  vec3 godMid = vec3(0.18, 0.08, 0.38);
+  vec3 godRim = vec3(0.52, 0.38, 0.72);
+  vec3 godHot = vec3(0.88, 0.82, 0.98);
+
+  vec3 godCol = godHub;
+  godCol = mix(godCol, godMid, smoothstep(0.0, 0.35, godR));
+  godCol = mix(godCol, godRim, smoothstep(0.25, 0.72, godR));
+  godCol = mix(godCol, godHot, smoothstep(0.65, 1.0, godR) * (1.0 - godT * 0.5));
+
+  // Sparse luminous particle field — stars, dissolving light
+  // each particle: hash a grid cell, place a point, compute brightness by distance
+  vec2 godP = d / R;
+  // slow drift upward and slightly outward — ascending
+  vec2 starCoord = godP * 12.0 + uTime * vec2(0.02, -0.18);
+  vec2 starI = floor(starCoord);
+  vec2 starF = fract(starCoord);
+
+  float stars = 0.0;
+  for (int sy = -1; sy <= 1; sy++) {
+    for (int sx = -1; sx <= 1; sx++) {
+      vec2 sn = vec2(float(sx), float(sy));
+      // random point within cell
+      vec2 sp = vec2(
+        hash(starI + sn),
+        hash(starI + sn + vec2(17.3, 41.7))
+      );
+      // distance from fragment to star point
+      float sd = length(starF - sn - sp);
+      // sparse: only brightest stars — threshold high
+      float starBright = hash(starI + sn + vec2(83.1, 29.4));
+      // only ~20% of cells have a visible star
+      float visible = step(0.78, starBright);
+      // twinkle: each star has its own phase
+      float twinkle = sin(uTime * (1.5 + starBright * 3.0) + starBright * 6.28) * 0.35 + 0.65;
+      stars += visible * twinkle * smoothstep(0.18, 0.0, sd);
+    }
+  }
+
+  float godStrength = smoothstep(0.05, 0.4, godR);
+  // stars glow white-violet against the base
+  godCol += vec3(0.70, 0.60, 0.95) * stars * godStrength * 1.2;
+  // subtle base shimmer — like distant nebula
+  float shimmer = fbm(godP * 3.0 + uTime * vec2(0.03, -0.12));
+  godCol *= mix(0.85, 1.05, shimmer);
+
+  float godEdgeFade = smoothstep(1.0, 0.45, godT);
+  godCol *= mix(0.45, 1.0, godEdgeFade);
+
+  // slow celestial breath
+  float goPulse = sin(uTime * 0.8) * 0.10 + 0.90;
+  godCol *= goPulse;
+
+  // ── Nidana rim band ───────────────────────────────────────────────────────
+  float rimInner = R;
+  float rimOuter = R + 0.042;
+  float lineW = 0.0022;  // single uniform half-width for all lines
+
+  // inner boundary — draw only outward into band so it doesn't double with wheel edge
+  float inInnerCircle = step(rimInner, dist) * step(dist, rimInner + lineW * 2.0);
+  // outer boundary
+  float inOuterCircle = step(rimOuter - lineW * 2.0, dist) * step(dist, rimOuter);
+  // band interior (between the two boundary lines)
+  float inBand = step(rimInner + lineW * 2.0, dist) * step(dist, rimOuter - lineW * 2.0);
+
+  // 12 spokes — use TAU-based mod to avoid PI wrap artifacts
+  // shift by PI/12 so spokes sit at multiples of PI/6, not at 0
+  float angShifted = mod(angle + TAU, PI / 6.0);  // always positive, no wrap issues
+  float angDist = min(angShifted, PI / 6.0 - angShifted);
+  float inSpoke = step(angDist, lineW * 2.0) * inBand;
+
+  float inRim = clamp(inInnerCircle + inOuterCircle + inSpoke, 0.0, 1.0);
+  vec3 rimCol = vec3(0.7, 0.55, 0.2); // dull gold
+
+  // ── Compose ───────────────────────────────────────────────────────────────
+  vec3 col = vec3(0.0);
+
+  col = mix(col, discBase, inWheel);
+  col = mix(col, hellCol, inHell);
+  col = mix(col, ghostCol, inGhost);
+  col = mix(col, animalCol, inAnimal);
+  col = mix(col, humanCol, inHuman);
+  col = mix(col, jgCol, inJG);
+  col = mix(col, godCol, inGod);
+  col = mix(col, rimCol, inRim);
+
+  // soft wheel edge — at outer rim boundary
+  float wheelEdge = 1.0 - smoothstep(rimOuter - 0.004, rimOuter + 0.004, dist);  float alpha = step(dist, rimOuter) * wheelEdge;
+  alpha = clamp(alpha, 0.0, 1.0);
+
+  // hell bleeds slightly outside wheel edge at rim (emissive glow)
+  float hellGlow = inHell * smoothstep(R + 0.05, R, dist) * (1.0 - wheelEdge);
+  col += vec3(0.4, 0.08, 0.0) * hellGlow * 0.6;
+  alpha = max(alpha, hellGlow * 0.5);
+
+  gl_FragColor = vec4(col, alpha);
+}`;
+
+// ── GL utils ─────────────────────────────────────────────────────────────────
+
+function makeShader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    console.error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+function makeProgram(vsSrc, fsSrc) {
+  const p = gl.createProgram();
+  gl.attachShader(p, makeShader(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, makeShader(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getLinkStatus) {} // fine
+  return p;
+}
+
+// Full-screen quad
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+  -1,-1,  1,-1,  -1,1,
+   1,-1,  1, 1,  -1,1
+]), gl.STATIC_DRAW);
+
+function bindQuad(prog) {
+  const loc = gl.getAttribLocation(prog, 'aPos');
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+}
+
+const bgProg    = makeProgram(VS, FS_BG);
+const wheelProg = makeProgram(VS, FS_WHEEL);
+
+// Enable blending for wheel layer
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+const startTime = performance.now();
+
+function draw() {
+  const t = (performance.now() - startTime) / 1000;
+  const W = canvas.width, H = canvas.height;
+
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  // BG pass
+  gl.useProgram(bgProg);
+  bindQuad(bgProg);
+  gl.uniform2f(gl.getUniformLocation(bgProg, 'uRes'), W, H);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  // Wheel pass
+  gl.useProgram(wheelProg);
+  bindQuad(wheelProg);
+  gl.uniform2f(gl.getUniformLocation(wheelProg, 'uRes'), W, H);
+  gl.uniform1f(gl.getUniformLocation(wheelProg, 'uTime'), t);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  requestAnimationFrame(draw);
+}
+
+draw();
+
+// ── Nidana Tibetan character overlay ─────────────────────────────────────
+// 12 nidanas clockwise from 12:30 (cell midpoint between gods and JG wedge)
+// First syllables of each nidana in Tibetan script
+const nidanas = [
+  'མ',   // 1. avidya — ignorance
+  'འདུ', // 2. samskara — formation
+  'རྣམ', // 3. vijnana — consciousness
+  'མིང', // 4. namarupa — name & form
+  'སྐྱེ', // 5. shadayatana — six senses
+  'རེག', // 6. sparsha — contact
+  'ཚོར', // 7. vedana — sensation
+  'སྲེད', // 8. trishna — craving
+  'ལེན', // 9. upadana — grasping
+  'སྲིད', // 10. bhava — becoming
+  'སྐྱེ', // 11. jati — birth
+  'རྒ',  // 12. jara-marana — aging/death
+];
+
+const nidanaSVG = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+nidanaSVG.id = 'nidana';
+nidanaSVG.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;pointer-events:none;overflow:visible;';
+document.body.appendChild(nidanaSVG);
+
+// create text elements
+const textEls = nidanas.map((char, i) => {
+  const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+  t.textContent = char;
+  t.setAttribute('font-family', 'Noto Serif Tibetan, serif');
+  t.setAttribute('fill', '#b8962a');
+  t.setAttribute('text-anchor', 'middle');
+  t.setAttribute('dominant-baseline', 'middle');
+  nidanaSVG.appendChild(t);
+  return t;
+});
+
+function syncNidana() {
+  const W = window.innerWidth, H = window.innerHeight;
+  nidanaSVG.setAttribute('viewBox', `0 0 ${W} ${H}`);
+
+  const aspect = W / H;
+  // wheel center — matches WebGL shader
+  const cx = W / 2;
+  const cy = H * (0.5 - 0.06);
+  const R = 0.36 * Math.min(W, H);
+  const Rout = R + 0.042 * Math.min(W, H);
+  // radial midpoint of the nidana band
+  const Rmid = (R + Rout) / 2;
+
+  // font size relative to band width
+  const bandW = Rout - R;
+  const fontSize = bandW * 0.72;
+
+  // cell 1 starts at 12:30 — that's 90° + 15° = 105° from 3 o'clock in standard math
+  // in our shader, angle 0 = 3 o'clock, PI/2 = 12 o'clock
+  // cell midpoints: 12:30 = 75° from horizontal = PI*75/180
+  // clockwise in screen space = decreasing angle
+  // 12:30 in screen coords: angle from positive x axis = 90° - 15° = 75° = PI*5/12
+  const startAngle = Math.PI * 5 / 12; // 75° — 12:30 position
+  const step = -Math.PI / 6; // clockwise = negative in math coords (y flipped in screen)
+
+  textEls.forEach((t, i) => {
+    const angle = startAngle + step * i;
+    const x = cx + Rmid * Math.cos(angle);
+    const y = cy - Rmid * Math.sin(angle); // y flipped for screen coords
+
+    // rotation: character points inward, top toward center
+    // angle in screen degrees, rotated so top faces center
+    const rotDeg = (-angle * 180 / Math.PI) + 90;
+
+    t.setAttribute('font-size', fontSize);
+    t.setAttribute('transform', `translate(${x},${y}) rotate(${rotDeg})`);
+  });
+}
+
+window.addEventListener('resize', syncNidana);
+syncNidana();
+</script>
+</body>
+</html>
